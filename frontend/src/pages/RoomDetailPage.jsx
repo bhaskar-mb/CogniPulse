@@ -442,6 +442,7 @@ function RoomDetailPage() {
       // Backend may answer synchronously (no Redis) or async with a jobId; the helper polls the
       // job internally and returns the same { success, questions } shape either way.
       const data = await requestQuestionGeneration(text, {
+        roomId: room?._id || roomId,
         numQuestions: roomSettings.questionsPerSegment,
         difficulty: roomSettings.difficulty,
         provider: roomSettings.questionProvider || 'google',
@@ -478,6 +479,7 @@ function RoomDetailPage() {
       genAbortRef.current = new AbortController()
       // Helper handles both the sync response and the async (jobId → poll) path.
       const data = await requestQuestionGeneration(text, {
+        roomId: room?._id || roomId,
         numQuestions: roomSettings.questionsPerSegment,
         difficulty: roomSettings.difficulty,
         provider: roomSettings.questionProvider || 'google',
@@ -1202,6 +1204,10 @@ function RoomDetailPage() {
           question: question.question,
           options: question.options,
           explanation: question.explanation,
+          codeSnippet: question.codeSnippet || '',
+          language: question.language || 'javascript',
+          difficulty: question.difficulty || roomSettings.difficulty || 'medium',
+          conceptTags: question.conceptTags || [],
           segmentIndex: question.segmentIndex,
           timeToAnswer: question.timeToAnswer || roomSettings.timeToAnswer || 30,
           points: question.points || roomSettings.points || 100,
@@ -1251,6 +1257,10 @@ function RoomDetailPage() {
           question: question.question,
           options: question.options,
           explanation: question.explanation,
+          codeSnippet: question.codeSnippet || '',
+          language: question.language || 'javascript',
+          difficulty: question.difficulty || roomSettings.difficulty || 'medium',
+          conceptTags: question.conceptTags || [],
           segmentIndex: question.segmentIndex,
           timeToAnswer: question.timeToAnswer || roomSettings.timeToAnswer || 30,
           points: question.points || roomSettings.points || 100,

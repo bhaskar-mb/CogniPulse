@@ -6,6 +6,10 @@ import roomRoutes from '../backend/src/routes/rooms.js'
 import questionRoutes from '../backend/src/routes/questions.js'
 import responseRoutes from '../backend/src/routes/responses.js'
 import analyticsRoutes from '../backend/src/routes/analytics.js'
+import ragRoutes from '../backend/src/routes/rag.js'
+import transcriptRoutes from '../backend/src/routes/transcripts.js'
+import adminRoutes from '../backend/src/routes/admin.js'
+import feedbackRoutes from '../backend/src/routes/feedback.js'
 import '../backend/src/models/index.js'
 
 const DEFAULT_MONGO_URI = 'mongodb+srv://bm7728025_db_user:69NIWzsGo7ra5Ba0@cluster0.zsq1agm.mongodb.net/cognipulse?retryWrites=true&w=majority'
@@ -62,6 +66,18 @@ app.use('/responses', responseRoutes)
 
 app.use('/api/analytics', analyticsRoutes)
 app.use('/analytics', analyticsRoutes)
+
+app.use('/api/rag', ragRoutes)
+app.use('/rag', ragRoutes)
+
+app.use('/api/transcripts', transcriptRoutes)
+app.use('/transcripts', transcriptRoutes)
+
+app.use('/api/admin', adminRoutes)
+app.use('/admin', adminRoutes)
+
+app.use('/api/feedback', feedbackRoutes)
+app.use('/feedback', feedbackRoutes)
 
 app.use((req, res) => {
   res.status(404).json({ error: 'Endpoint not found', path: req.url })

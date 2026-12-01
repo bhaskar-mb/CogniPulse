@@ -7,6 +7,35 @@ import path from 'path'
  */
 
 /**
+ * Extract text and page count from a PDF buffer.
+ * Supports both pdf-parse v2 (named `PDFParse` class) and v1 (callable default export).
+ */
+async function extractPdfText(dataBuffer) {
+  const mod = await import('pdf-parse')
+  if (typeof mod.PDFParse === 'function') {
+    const parser = new mod.PDFParse({ data: dataBuffer })
+    try {
+      const pdfData = await parser.getText()
+      return {
+        text: pdfData?.text || '',
+        pageCount: pdfData?.total || 1
+      }
+    } finally {
+      await parser.destroy().catch(() => {})
+    }
+  }
+  const legacyFn = typeof mod.default === 'function' ? mod.default : (typeof mod === 'function' ? mod : null)
+  if (legacyFn) {
+    const pdfData = await legacyFn(dataBuffer)
+    return {
+      text: pdfData?.text || '',
+      pageCount: pdfData?.numpages || 1
+    }
+  }
+  throw new Error('Unsupported pdf-parse module export')
+}
+
+/**
  * Parse a file from disk or buffer based on file extension / mime type.
  * @param {string} filePath - Absolute path to uploaded file
  * @param {string} originalName - Original filename
@@ -21,11 +50,9 @@ export async function parseDocument(filePath, originalName) {
   try {
     if (ext === 'pdf') {
       const dataBuffer = fs.readFileSync(filePath)
-      // Dynamic import to support ESM environments
-      const pdfParse = (await import('pdf-parse')).default || (await import('pdf-parse'))
-      const pdfData = await pdfParse(dataBuffer)
-      rawText = pdfData.text || ''
-      pageCount = pdfData.numpages || 1
+      const pdfResult = await extractPdfText(dataBuffer)
+      rawText = pdfResult.text
+      pageCount = pdfResult.pageCount
     } else if (ext === 'docx') {
       const mammoth = (await import('mammoth')).default || (await import('mammoth'))
       const result = await mammoth.extractRawText({ path: filePath })
@@ -74,7 +101,8 @@ export function cleanText(text) {
     // Replace carriage returns
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
-    // Remove repeated page header/footer markers (e.g. Page X of Y)
+    // Remove repeated page header/footer markers (e.g. Page X of Y, -- X of Y --)
+    .replace(/\n?\s*--\s*\d+\s+of\s+\d+\s*--\s*\n?/gi, '\n')
     .replace(/\n\s*page\s+\d+(\s+of\s+\d+)?\s*\n/gi, '\n')
     // Replace 3+ consecutive newlines with 2
     .replace(/\n{3,}/g, '\n\n')

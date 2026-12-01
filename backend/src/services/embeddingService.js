@@ -38,7 +38,7 @@ async function generateGoogleEmbedding(text) {
 
   const truncatedText = text.slice(0, 7000)
 
-  // Try gemini-embedding-001, text-embedding-004 or embedding-001
+  // Try gemini-embedding-001 first (active v1beta model), then fallbacks
   const models = ['gemini-embedding-001', 'text-embedding-004', 'embedding-001']
   for (const m of models) {
     try {
@@ -49,7 +49,8 @@ async function generateGoogleEmbedding(text) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             content: { parts: [{ text: truncatedText }] }
-          })
+          }),
+          signal: AbortSignal.timeout(6000)
         }
       )
 
@@ -58,6 +59,8 @@ async function generateGoogleEmbedding(text) {
         const values = data.embedding?.values
         if (values && Array.isArray(values)) return values
       }
+      // Don't retry older 404 models if key or quota failed permanently
+      if (response.status === 401 || response.status === 403) break
     } catch {
       // try next
     }
@@ -139,10 +142,14 @@ export async function generateEmbedding(text) {
  * @returns {Promise<number[][]>}
  */
 export async function generateBatchEmbeddings(texts) {
-  const results = []
-  for (const text of texts) {
-    const emb = await generateEmbedding(text)
-    results.push(emb)
+  const BATCH_SIZE = 5
+  const results = new Array(texts.length)
+  for (let i = 0; i < texts.length; i += BATCH_SIZE) {
+    const slice = texts.slice(i, i + BATCH_SIZE)
+    const embeddings = await Promise.all(slice.map(t => generateEmbedding(t)))
+    embeddings.forEach((emb, offset) => {
+      results[i + offset] = emb
+    })
   }
   return results
 }

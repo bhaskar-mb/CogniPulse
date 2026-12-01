@@ -2,6 +2,7 @@ import express from 'express'
 import multer from 'multer'
 import path from 'path'
 import fs from 'fs'
+import os from 'os'
 import { authenticate, authorize, requireApprovedTeacher } from '../middleware/auth.js'
 import CourseMaterial from '../models/CourseMaterial.js'
 import Room from '../models/Room.js'
@@ -14,10 +15,17 @@ import StudentLearningProfile from '../models/StudentLearningProfile.js'
 
 const router = express.Router()
 
-// Configure multer storage for uploaded course materials
-const uploadDir = path.resolve(process.cwd(), 'uploads/materials')
-if (!fs.existsSync(uploadDir)) {
-  fs.mkdirSync(uploadDir, { recursive: true })
+// Configure multer storage for uploaded course materials (fallback to OS temp dir on read-only hosts)
+let uploadDir = path.resolve(process.cwd(), 'uploads/materials')
+try {
+  if (!fs.existsSync(uploadDir)) {
+    fs.mkdirSync(uploadDir, { recursive: true })
+  }
+} catch {
+  uploadDir = path.join(os.tmpdir(), 'cognipulse-materials')
+  if (!fs.existsSync(uploadDir)) {
+    fs.mkdirSync(uploadDir, { recursive: true })
+  }
 }
 
 const storage = multer.diskStorage({
@@ -51,6 +59,7 @@ router.use(authenticate)
  */
 router.post('/materials/upload', authorize('teacher'), requireApprovedTeacher, upload.single('file'), async (req, res) => {
   let uploadedFilePath = null
+  let createdMaterial = null
   try {
     const { roomId, title, description } = req.body
     if (!roomId) {
@@ -71,26 +80,29 @@ router.post('/materials/upload', authorize('teacher'), requireApprovedTeacher, u
       return res.status(403).json({ success: false, error: 'Not authorized to upload materials to this room' })
     }
 
-    // 1. Create CourseMaterial record
+    // 1. Parse and chunk BEFORE persisting material so parse failures leave no orphan 'processing' records
+    const { text } = await parseDocument(uploadedFilePath, originalName)
+    const chunks = chunkText(text, { chunkSize: 650, overlap: 100 })
+    if (!chunks.length) {
+      return res.status(400).json({ success: false, error: `Document ${originalName} produced no readable content` })
+    }
+
+    // 2. Create CourseMaterial record
+    const allowedFileTypes = new Set(['pdf', 'docx', 'pptx', 'txt', 'md'])
     const material = new CourseMaterial({
       roomId,
       teacherId: req.user._id,
       title: title || originalName.replace(/\.[^/.]+$/, ''),
       fileName: originalName,
-      fileType: ext || 'pdf',
+      fileType: allowedFileTypes.has(ext) ? ext : 'other',
       fileSize: req.file.size,
       status: 'processing',
       description: description || ''
     })
     await material.save()
+    createdMaterial = material
 
-    // 2. Parse document text
-    const { text, metadata } = await parseDocument(uploadedFilePath, originalName)
-
-    // 3. Chunk text semantically
-    const chunks = chunkText(text, { chunkSize: 650, overlap: 100 })
-
-    // 4. Index into Vector Store
+    // 3. Index into Vector Store
     const savedChunks = await indexDocumentChunks({
       roomId,
       sourceId: material._id,
@@ -100,7 +112,7 @@ router.post('/materials/upload', authorize('teacher'), requireApprovedTeacher, u
       chunks
     })
 
-    // 5. Update material status
+    // 4. Update material status
     material.status = 'indexed'
     material.totalChunks = savedChunks.length
     material.topics = Array.from(new Set(chunks.flatMap(c => c.concepts || []))).slice(0, 10)
@@ -119,6 +131,11 @@ router.post('/materials/upload', authorize('teacher'), requireApprovedTeacher, u
     })
   } catch (err) {
     console.error('[RAG Upload Error]:', err)
+    if (createdMaterial) {
+      try {
+        await CourseMaterial.findByIdAndUpdate(createdMaterial._id, { status: 'failed' })
+      } catch (_) {}
+    }
     if (uploadedFilePath && fs.existsSync(uploadedFilePath)) {
       try { fs.unlinkSync(uploadedFilePath) } catch (_) {}
     }

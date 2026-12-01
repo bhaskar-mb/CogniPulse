@@ -1,6 +1,7 @@
 import { config } from '../config.js'
-import { querySimilarChunks } from './vectorStoreService.js'
+import { retrieveChunksWithFallback } from './vectorStoreService.js'
 import StudentLearningProfile from '../models/StudentLearningProfile.js'
+import Transcript from '../models/Transcript.js'
 
 /**
  * Adaptive Classroom RAG Engine & Context Fusion Layer
@@ -21,22 +22,57 @@ export async function buildFusedContext({
   category = 'MCQ', // 'MCQ' | 'CODING' | 'CONCEPT' | 'MIXED'
   numQuestions = 2
 }) {
-  const docTypes = []
-  if (includeCourseMaterials) docTypes.push('course_material')
-  if (includePreviousLectures) docTypes.push('previous_lecture')
-  docTypes.push('current_lecture')
-
-  const query = searchTopic || currentTranscript.slice(0, 300) || 'Core lecture concepts'
-
-  // 1. Vector Search for relevant chunks
-  let retrievedChunks = []
-  if (roomId) {
-    retrievedChunks = await querySimilarChunks(query, roomId, {
-      topK: 4,
-      docTypes,
-      minScore: 0.08
-    })
+  // If no live transcript was supplied (e.g. right after segment reset or page reload),
+  // hydrate from the room's most recent saved lecture speech transcripts.
+  let effectiveTranscript = (currentTranscript || '').trim()
+  if (!effectiveTranscript && roomId) {
+    try {
+      const recentTranscripts = await Transcript.find({ roomId })
+        .sort({ createdAt: -1 })
+        .limit(3)
+        .lean()
+      if (recentTranscripts.length > 0) {
+        effectiveTranscript = recentTranscripts
+          .reverse()
+          .map(t => t.text)
+          .filter(Boolean)
+          .join(' ')
+          .trim()
+      }
+    } catch (err) {
+      console.warn('[RagEngine] Could not load recent transcripts:', err.message)
+    }
   }
+
+  const query = (searchTopic || effectiveTranscript.slice(0, 400) || '').trim() || 'Core lecture concepts'
+
+  // 1. Retrieve each source separately so neither crowds out the other, with fallback if scores are low.
+  let materialChunks = []
+  let lectureChunks = []
+  if (roomId) {
+    const tasks = []
+    if (includeCourseMaterials) {
+      tasks.push(
+        retrieveChunksWithFallback(query, roomId, { docType: 'course_material', topK: 4, minScore: 0.04 })
+          .then(res => { materialChunks = res })
+      )
+    }
+    if (includePreviousLectures) {
+      tasks.push(
+        Promise.all([
+          retrieveChunksWithFallback(query, roomId, { docType: 'previous_lecture', topK: 2, minScore: 0.04 }),
+          !effectiveTranscript
+            ? retrieveChunksWithFallback(query, roomId, { docType: 'current_lecture', topK: 2, minScore: 0.04 })
+            : Promise.resolve([])
+        ]).then(([prevRes, curRes]) => {
+          lectureChunks = [...curRes, ...prevRes]
+        })
+      )
+    }
+    await Promise.all(tasks)
+  }
+
+  const retrievedChunks = [...materialChunks, ...lectureChunks]
 
   // 2. Fetch Student / Class Learning Profile to detect weak areas
   let weakConcepts = []
@@ -65,18 +101,17 @@ export async function buildFusedContext({
   }
 
   // 3. Assemble Fused Context
-  const materialContext = retrievedChunks
-    .filter(r => r.chunk.docType === 'course_material')
-    .map((r, i) => `[Course Material: ${r.chunk.sourceTitle || 'Notes'}]\n${r.chunk.text}`)
+  const materialContext = materialChunks
+    .map(r => `[Course Material: ${r.chunk.sourceTitle || 'Notes'}]\n${r.chunk.text}`)
     .join('\n\n')
 
-  const prevLectureContext = retrievedChunks
-    .filter(r => r.chunk.docType === 'previous_lecture')
-    .map((r, i) => `[Previous Lecture: ${r.chunk.sourceTitle || 'Past Session'}]\n${r.chunk.text}`)
+  const prevLectureContext = lectureChunks
+    .map(r => `[Lecture History: ${r.chunk.sourceTitle || 'Session'}]\n${r.chunk.text}`)
     .join('\n\n')
 
   const fusedPrompt = buildRagQuestionPrompt({
-    currentTranscript,
+    currentTranscript: effectiveTranscript,
+    searchTopic,
     materialContext,
     prevLectureContext,
     adaptiveProfileNote,
@@ -89,10 +124,11 @@ export async function buildFusedContext({
     prompt: fusedPrompt,
     retrievedChunks,
     weakConcepts,
+    effectiveTranscript,
     contextSummary: {
       hasCourseMaterials: !!materialContext,
       hasPrevLectures: !!prevLectureContext,
-      hasCurrentTranscript: !!currentTranscript,
+      hasCurrentTranscript: !!effectiveTranscript,
       retrievedCount: retrievedChunks.length
     }
   }
@@ -103,6 +139,7 @@ export async function buildFusedContext({
  */
 function buildRagQuestionPrompt({
   currentTranscript,
+  searchTopic,
   materialContext,
   prevLectureContext,
   adaptiveProfileNote,
@@ -114,44 +151,45 @@ function buildRagQuestionPrompt({
   
   if (category === 'CODING') {
     categoryInstructions = `Generate ${numQuestions} REAL-TIME CODING QUESTIONS.
-- Question text MUST BE CRISP, DIRECT, and UNDER 80 CHARACTERS.
-- Include a short, clean code snippet (3-6 lines max).
-- Options must be concise outputs, edge cases, or short bug fixes (under 40 chars each).`
+- Question text must be crisp, direct, and under 110 characters.
+- Include a short, clean code snippet (3-6 lines max) grounded in the lesson/materials.
+- Options must be concise outputs, edge cases, or short bug fixes (under 65 chars each).`
   } else if (category === 'CONCEPT') {
     categoryInstructions = `Generate ${numQuestions} REAL-TIME CONCEPT QUESTIONS.
-- Question text MUST BE CRISP, DIRECT, and UNDER 80 CHARACTERS (e.g. "What is the primary purpose of X?").
-- Focus on core principles from the teacher's lesson.
-- Options must be short and clear (under 50 chars each). Exactly one correct option.`
+- Question text must be crisp, direct, and under 110 characters (e.g. "What is the primary purpose of a base case in recursion?").
+- Focus on core principles from the teacher's speech and uploaded materials.
+- Options must be short and clear (under 65 chars each). Exactly one correct option.`
   } else if (category === 'MIXED') {
     categoryInstructions = `Generate ${numQuestions} REAL-TIME QUESTIONS combining MCQ, Concept checks, and Coding problems.
-- All question texts MUST be under 80 characters.
-- Keep options concise and realistic (under 50 chars each).`
+- All question texts must be under 110 characters.
+- Keep options concise and realistic (under 65 chars each).`
   } else {
     categoryInstructions = `Generate ${numQuestions} REAL-TIME MULTIPLE CHOICE QUESTIONS (MCQ).
-- Question text MUST BE CONCISE, DIRECT, and UNDER 80 CHARACTERS.
+- Question text must be concise, direct, and under 110 characters.
 - Exactly 4 options (A, B, C, D) with 1 correct answer.
-- Options must be short, realistic phrases (under 50 chars each).`
+- Options must be short, realistic phrases (under 65 chars each).`
   }
 
-  return `You are the CogniPulse Adaptive Classroom Real-Time Quiz Engine. Generate realistic, exam-standard questions based strictly on the teacher's lesson context:
+  return `You are the CogniPulse Adaptive Classroom Real-Time Quiz Engine. Generate exact, exam-standard questions grounded directly in BOTH what the teacher spoke AND the uploaded course materials below:
 
-=== CONTEXT 1: TEACHER LECTURE TRANSCRIPT ===
-${currentTranscript || 'No live transcript provided; rely on Course Materials.'}
+=== CONTEXT 1: TEACHER LECTURE SPEECH / TRANSCRIPT ===
+${currentTranscript || 'No live speech transcript provided; rely strictly on Context 2 & Context 3.'}
 
-=== CONTEXT 2: RETRIEVED COURSE MATERIALS ===
-${materialContext || 'No additional course materials uploaded.'}
+=== CONTEXT 2: UPLOADED COURSE MATERIALS ===
+${materialContext || 'No uploaded course materials available for this room.'}
 
-=== CONTEXT 3: PREVIOUS LECTURES CONTEXT ===
+=== CONTEXT 3: PREVIOUS / INDEXED LECTURE CONTEXT ===
 ${prevLectureContext || 'No previous lecture history.'}
 
-=== ADAPTIVE LEARNING PROFILE ===
-${adaptiveProfileNote || 'Target general classroom comprehension.'}
+=== TOPIC FOCUS & ADAPTIVE LEARNING PROFILE ===
+${searchTopic ? `Teacher Focus Topic: ${searchTopic}\n` : ''}${adaptiveProfileNote || 'Target general classroom comprehension.'}
 
 === GENERATION RULES ===
-1. QUESTION LENGTH: Max 80 characters. Be direct, clear, and realistic.
-2. OPTIONS: Exactly 4 options. Max 50 characters per option.
-3. GROUNDING: Must test exact concepts from the teacher's session.
-4. Difficulty: ${difficulty.toUpperCase()} | Category: ${category} | Count: ${numQuestions}
+1. QUESTION LENGTH: Concise and direct (max 110 characters). Never copy conversational filler.
+2. OPTIONS: Exactly 4 plausible options, concise (max 65 characters each), exactly 1 marked "isCorrect": true.
+3. EXACT GROUNDING & FUSION: Test the exact concepts, definitions, mechanisms, and examples present in BOTH the teacher's speech (Context 1) and the uploaded materials (Context 2) whenever both are provided.
+4. STANDALONE WORDING: Never say "according to the material", "the teacher said", "speaker", or "transcript". Phrase as clean standalone academic questions.
+5. Difficulty: ${difficulty.toUpperCase()} | Category: ${category} | Count: ${numQuestions}
 
 ${categoryInstructions}
 
@@ -210,8 +248,26 @@ function parseAndFormatQuestions(responseText, category, difficulty) {
 
     return questions.map((q, idx) => {
       let qText = (q.question || 'Question text').trim()
-      if (qText.length > 85) {
-        qText = cleanShorten(qText, 80)
+      if (qText.length > 130) {
+        qText = cleanShorten(qText, 120)
+      }
+
+      const rawOptions = (q.options || []).map(opt => ({
+        text: (opt.text || opt.option || 'Option').slice(0, 90),
+        isCorrect: !!(opt.isCorrect || opt.correct)
+      }))
+      // Guarantee exactly 1 correct option for MCQ/CONCEPT/CODING
+      const correctCount = rawOptions.filter(o => o.isCorrect).length
+      if (correctCount === 0 && rawOptions.length > 0) {
+        rawOptions[0].isCorrect = true
+      } else if (correctCount > 1) {
+        let seenCorrect = false
+        rawOptions.forEach(o => {
+          if (o.isCorrect) {
+            if (!seenCorrect) seenCorrect = true
+            else o.isCorrect = false
+          }
+        })
       }
 
       return {
@@ -222,11 +278,8 @@ function parseAndFormatQuestions(responseText, category, difficulty) {
         language: q.language || 'javascript',
         difficulty: q.difficulty || difficulty,
         conceptTags: (q.conceptTags && q.conceptTags.length > 0) ? q.conceptTags.map(t => t.slice(0, 30)) : ['Lesson Topic'],
-        options: (q.options || []).map(opt => ({
-          text: (opt.text || 'Option').slice(0, 60),
-          isCorrect: !!opt.isCorrect
-        })),
-        explanation: (q.explanation || '').slice(0, 200),
+        options: rawOptions,
+        explanation: (q.explanation || '').slice(0, 220),
         createdAt: new Date().toISOString()
       }
     })
@@ -240,7 +293,7 @@ function parseAndFormatQuestions(responseText, category, difficulty) {
  * Execute LLM call with provider cascade (Gemini -> OpenAI -> Claude -> MiniMax -> Fallback)
  */
 export async function generateRagQuestions(fusedContextConfig) {
-  const { prompt, retrievedChunks, weakConcepts, contextSummary } = await buildFusedContext(fusedContextConfig)
+  const { prompt, retrievedChunks, weakConcepts, contextSummary, effectiveTranscript } = await buildFusedContext(fusedContextConfig)
   const { provider = 'google', numQuestions = 2, category = 'MCQ', difficulty = 'medium' } = fusedContextConfig
 
   console.log(`[RagEngine] Generating ${numQuestions} ${category} questions with RAG context...`)
@@ -277,7 +330,7 @@ export async function generateRagQuestions(fusedContextConfig) {
   if (!questions || questions.length === 0) {
     console.log('[RagEngine] Using local fallback question generator...')
     questions = generateLocalRagFallback({
-      currentTranscript: fusedContextConfig.currentTranscript,
+      currentTranscript: effectiveTranscript || fusedContextConfig.currentTranscript,
       retrievedChunks,
       category,
       difficulty,
@@ -295,10 +348,11 @@ export async function generateRagQuestions(fusedContextConfig) {
 
 /**
  * Local Fallback generator when all AI providers are offline
- * Produces crisp, realistic <=80 char questions grounded in lecture text
+ * Produces crisp, realistic questions grounded in both lecture speech and uploaded materials
  */
 function generateLocalRagFallback({ currentTranscript, retrievedChunks, category, difficulty, numQuestions }) {
-  const contextSnippet = currentTranscript || (retrievedChunks?.[0]?.chunk?.text) || 'Core principles of software architecture and algorithms'
+  const chunkTextCombined = (retrievedChunks || []).map(r => r.chunk?.text).filter(Boolean).join('\n')
+  const contextSnippet = [currentTranscript, chunkTextCombined].filter(Boolean).join('. ') || 'Core principles of software architecture and algorithms'
   const sentences = contextSnippet
     .split(/(?<=[.!?])\s+/)
     .map(s => s.trim().replace(/^[^a-zA-Z0-9]+/, ''))
@@ -424,10 +478,10 @@ function generateLocalRagFallback({ currentTranscript, retrievedChunks, category
 async function callGoogle(prompt) {
   const models = [
     'gemini-flash-lite-latest',
+    'gemini-3-flash-preview',
     'gemini-flash-latest',
     'gemini-3.8-flash',
-    'gemini-3.5-flash',
-    'gemini-2.5-flash-lite'
+    'gemini-3.5-flash'
   ]
   for (const m of models) {
     try {
@@ -437,7 +491,8 @@ async function callGoogle(prompt) {
         body: JSON.stringify({
           contents: [{ parts: [{ text: prompt }] }],
           generationConfig: { temperature: 0.7, maxOutputTokens: 2500 }
-        })
+        }),
+        signal: AbortSignal.timeout(15000)
       })
       if (res.ok) {
         const data = await res.json()

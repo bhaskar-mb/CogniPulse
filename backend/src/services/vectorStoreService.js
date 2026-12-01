@@ -2,7 +2,7 @@ import mongoose from 'mongoose'
 import RagChunk from '../models/RagChunk.js'
 import CourseMaterial from '../models/CourseMaterial.js'
 import Transcript from '../models/Transcript.js'
-import { generateEmbedding, cosineSimilarity } from './embeddingService.js'
+import { generateBatchEmbeddings, generateEmbedding, cosineSimilarity } from './embeddingService.js'
 
 const CHROMA_URL = process.env.CHROMA_URL || ''
 
@@ -34,25 +34,20 @@ export async function indexDocumentChunks({
     await RagChunk.deleteMany({ sourceId: sourceObjId })
   }
 
-  const chunkDocs = []
-
-  for (const chunk of chunks) {
-    const embedding = await generateEmbedding(chunk.text)
-
-    chunkDocs.push({
-      roomId: roomObjId,
-      sourceId: sourceObjId,
-      sourceModel,
-      docType,
-      sourceTitle,
-      chunkIndex: chunk.chunkIndex,
-      text: chunk.text,
-      cleanedText: chunk.text,
-      tokenCount: chunk.tokenCount || Math.round(chunk.text.length / 4),
-      embedding,
-      concepts: chunk.concepts || []
-    })
-  }
+  const embeddings = await generateBatchEmbeddings(chunks.map(c => c.text))
+  const chunkDocs = chunks.map((chunk, i) => ({
+    roomId: roomObjId,
+    sourceId: sourceObjId,
+    sourceModel,
+    docType,
+    sourceTitle,
+    chunkIndex: chunk.chunkIndex,
+    text: chunk.text,
+    cleanedText: chunk.text,
+    tokenCount: chunk.tokenCount || Math.round(chunk.text.length / 4),
+    embedding: embeddings[i],
+    concepts: chunk.concepts || []
+  }))
 
   const saved = await RagChunk.insertMany(chunkDocs)
 
@@ -182,6 +177,54 @@ export async function querySimilarChunks(query, roomId, options = {}) {
     .filter(item => item.score >= minScore)
     .sort((a, b) => b.score - a.score)
     .slice(0, topK)
+}
+
+/**
+ * Retrieve chunks for a specific docType in a room using semantic search,
+ * falling back to the earliest stored chunks if semantic similarity filters everything out
+ * (e.g., when query is empty/short or uses different vocabulary than the uploaded notes).
+ */
+export async function retrieveChunksWithFallback(query, roomId, { docType, topK = 4, minScore = 0.04 } = {}) {
+  if (!roomId || !docType) return []
+  const searchQuery = (query || '').trim() || 'core concepts definitions examples'
+
+  let results = await querySimilarChunks(searchQuery, roomId, {
+    topK,
+    docTypes: [docType],
+    minScore
+  })
+
+  if (results.length < topK) {
+    const roomObjId = new mongoose.Types.ObjectId(roomId)
+    const seenIds = new Set(results.map(r => String(r.chunk._id)))
+    const fallbackDocs = await RagChunk.find({ roomId: roomObjId, docType })
+      .sort({ createdAt: -1, chunkIndex: 1 })
+      .limit(topK * 2)
+      .lean()
+
+    for (const doc of fallbackDocs) {
+      if (results.length >= topK) break
+      if (seenIds.has(String(doc._id))) continue
+      seenIds.add(String(doc._id))
+      results.push({
+        chunk: {
+          _id: doc._id,
+          sourceId: doc.sourceId,
+          sourceModel: doc.sourceModel,
+          docType: doc.docType,
+          sourceTitle: doc.sourceTitle,
+          chunkIndex: doc.chunkIndex,
+          text: doc.text,
+          concepts: doc.concepts || []
+        },
+        score: 0.01,
+        vectorScore: 0,
+        keywordScore: 0
+      })
+    }
+  }
+
+  return results
 }
 
 /**

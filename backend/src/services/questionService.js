@@ -272,7 +272,7 @@ export function extractPropositions(cleanText) {
 }
 
 // Build prompt for question generation
-export function buildQuestionPrompt(transcript, questionTypes, difficulty = 'medium') {
+export function buildQuestionPrompt(transcript, questionTypes, difficulty = 'medium', materialContext = '') {
   const cleaned = cleanTranscriptText(transcript)
   const typeInstructions = questionTypes.map((type, index) => {
     switch (type) {
@@ -297,10 +297,14 @@ export function buildQuestionPrompt(transcript, questionTypes, difficulty = 'med
     difficultyDirective = `DIFFICULTY EMPHASIS: MEDIUM difficulty - Balanced blend of direct factual recall, conceptual understanding, and practical application (do not label or mention them in the question text).`
   }
 
+  const materialsBlock = materialContext
+    ? `\n\nUPLOADED COURSE MATERIALS (fuse with the teacher's speech above so questions test exact definitions, concepts, and details covered across both):\n${materialContext}`
+    : ''
+
   return `You are an expert educational assessment specialist. Based EXCLUSIVELY on the provided session content, write ${questionTypes.length} high-quality quiz questions that accurately test the exact concepts, definitions, and mechanisms taught.
 
 SESSION CONTENT:
-${cleaned || transcript}
+${cleaned || transcript}${materialsBlock}
 
 ${difficultyDirective}
 
@@ -574,10 +578,10 @@ async function generateWithGoogle(prompt, model = 'gemini-flash-lite-latest') {
   const modelsToTry = [
     model,
     'gemini-flash-lite-latest',
+    'gemini-3-flash-preview',
     'gemini-flash-latest',
     'gemini-3.8-flash',
-    'gemini-3.5-flash',
-    'gemini-2.5-flash-lite'
+    'gemini-3.5-flash'
   ].filter((m, i, arr) => m && arr.indexOf(m) === i)
 
   for (const m of modelsToTry) {
@@ -601,7 +605,8 @@ async function generateWithGoogle(prompt, model = 'gemini-flash-lite-latest') {
             temperature: 0.7,
             maxOutputTokens: 4000
           }
-        })
+        }),
+        signal: AbortSignal.timeout(15000)
       })
 
       if (response.ok) {
@@ -818,17 +823,38 @@ export function generateFallbackQuestions(transcript, questionTypes) {
 
 // Main question generation function
 export async function generateQuestions(transcript, cfg) {
-  const { numQuestions = 2, difficulty = 'medium', provider = 'google', questionTypeMix = null } = cfg || {}
+  const { numQuestions = 2, difficulty = 'medium', provider = 'google', questionTypeMix = null, roomId = null } = cfg || {}
 
   if (!transcript || transcript.trim().length === 0) {
     throw new Error('Transcript is required')
+  }
+
+  // If roomId is provided, fuse uploaded course materials with the teacher's speech
+  let materialContext = ''
+  if (roomId) {
+    try {
+      const { retrieveChunksWithFallback } = await import('./vectorStoreService.js')
+      const chunks = await retrieveChunksWithFallback(transcript.slice(0, 350), roomId, {
+        docType: 'course_material',
+        topK: 4,
+        minScore: 0.04
+      })
+      if (chunks.length > 0) {
+        materialContext = chunks
+          .map(r => `[${r.chunk.sourceTitle || 'Course Material'}]\n${r.chunk.text}`)
+          .join('\n\n')
+        console.log(`[QuestionService] Fused ${chunks.length} course material chunks for room ${roomId}`)
+      }
+    } catch (ragErr) {
+      console.warn('[QuestionService] Optional RAG material lookup skipped:', ragErr.message)
+    }
   }
 
   // Use provided questionTypeMix or generate default based on numQuestions
   const questionTypes = questionTypeMix 
     ? generateFromMix(questionTypeMix, numQuestions)
     : getQuestionTypeMix(numQuestions)
-  const prompt = buildQuestionPrompt(transcript, questionTypes, difficulty)
+  const prompt = buildQuestionPrompt(transcript, questionTypes, difficulty, materialContext)
 
   console.log(`Generating ${numQuestions} questions with provider '${provider}'...`)
 
@@ -862,7 +888,8 @@ export async function generateQuestions(transcript, cfg) {
 
   if (!questions || questions.length === 0) {
     console.log('Falling back to structured local question generator...')
-    questions = generateFallbackQuestions(transcript, questionTypes)
+    const fallbackSource = materialContext ? `${transcript}. ${materialContext}` : transcript
+    questions = generateFallbackQuestions(fallbackSource, questionTypes)
   }
 
   console.log(`Generated ${questions.length} questions successfully`)
