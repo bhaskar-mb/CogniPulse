@@ -32,37 +32,50 @@ function TextQuestionApprovalPopup({
 
   const currentQuestion = pendingQuestions[currentIndex]
 
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) {
+        clearInterval(timerRef.current)
+        timerRef.current = null
+      }
+    }
+  }, [])
+
   // Start the countdown timer for a launched question
   const startTimer = (questionIndex) => {
     if (timerRef.current) {
       clearInterval(timerRef.current)
+      timerRef.current = null
     }
     
-    const tta = pendingQuestions[questionIndex]?.timeToAnswer || defaultTimeToAnswer
-    setTimeLeft(tta)
+    let remaining = pendingQuestions[questionIndex]?.timeToAnswer || defaultTimeToAnswer
+    setTimeLeft(remaining)
     setIsTimerActive(true)
     setLaunchedQuestionIndex(questionIndex)
     
     timerRef.current = setInterval(() => {
-      setTimeLeft(prev => {
-        if (prev <= 1) {
+      remaining -= 1
+      if (remaining <= 0) {
+        if (timerRef.current) {
           clearInterval(timerRef.current)
           timerRef.current = null
-          setIsTimerActive(false)
-          
-          // Auto-advance when timer hits 0
-          if (questionIndex < pendingQuestions.length - 1) {
-            setTimeout(() => moveToNext(), 300)
-          } else {
-            setTimeout(() => {
-              if (onNext) onNext()
-              else onClose()
-            }, 300)
-          }
-          return 0
         }
-        return prev - 1
-      })
+        setTimeLeft(0)
+        setIsTimerActive(false)
+        setLaunchedQuestionIndex(-1)
+
+        // Auto-advance when timer hits 0 (outside state updater for StrictMode safety)
+        if (questionIndex < pendingQuestions.length - 1) {
+          setTimeout(() => moveToNext(), 300)
+        } else {
+          setTimeout(() => {
+            if (onNext) onNext()
+            else onClose()
+          }, 300)
+        }
+        return
+      }
+      setTimeLeft(remaining)
     }, 1000)
   }
 
@@ -77,7 +90,7 @@ function TextQuestionApprovalPopup({
 
   const moveToNext = () => {
     if (currentIndex < pendingQuestions.length - 1) {
-      setCurrentIndex(prev => prev + 1)
+      setCurrentIndex(prev => Math.min(prev + 1, pendingQuestions.length - 1))
     }
   }
 

@@ -1219,19 +1219,16 @@ function RoomDetailPage() {
         const data = await response.json()
         setGeneratedQuestions(prev => [data.question, ...prev])
 
-        // Emit to students via socket
-        if (socket && room?.code) {
+        // Emit via socket only when the REST handler didn't already broadcast (e.g. serverless backend)
+        if (!data.broadcasted && socket && room?.code) {
           socket.emit('new_question', {
             roomCode: room.code.toUpperCase(),
             question: data.question
           })
-          if (room._id) {
-            socket.emit('new_question', {
-              roomCode: String(room._id),
-              question: data.question
-            })
-          }
         }
+      } else {
+        const errData = await response.json().catch(() => ({}))
+        console.error('Failed to launch question:', response.status, errData)
       }
     } catch (error) {
       console.error('Failed to save question:', error)
@@ -1272,18 +1269,15 @@ function RoomDetailPage() {
         const data = await response.json()
         setGeneratedQuestions(prev => [data.question, ...prev])
 
-        if (socket && room?.code) {
+        if (!data.broadcasted && socket && room?.code) {
           socket.emit('new_question', {
             roomCode: room.code.toUpperCase(),
             question: data.question
           })
-          if (room._id) {
-            socket.emit('new_question', {
-              roomCode: String(room._id),
-              question: data.question
-            })
-          }
         }
+      } else {
+        const errData = await response.json().catch(() => ({}))
+        console.error('Failed to launch text question:', response.status, errData)
       }
     } catch (error) {
       console.error('Failed to save text question:', error)
@@ -1323,23 +1317,13 @@ function RoomDetailPage() {
         const data = await response.json()
         setGeneratedQuestions(prev => [data.question, ...prev])
 
-        // Emit to socket for students to receive (include roomCode)
-        console.log('Emitting new_question event:', { roomCode: room.code, question: data.question })
-        console.log('Socket connected:', !!socket, 'isConnected:', isConnected, 'isRoomJoined:', isRoomJoined)
-        if (socket && room?.code) {
+        // Emit to socket only when the REST handler didn't already broadcast (e.g. serverless backend)
+        if (!data.broadcasted && socket && room?.code) {
           socket.emit('new_question', {
             roomCode: room.code.toUpperCase(),
             question: data.question
           })
-          if (room._id) {
-            socket.emit('new_question', {
-              roomCode: String(room._id),
-              question: data.question
-            })
-          }
           console.log('new_question event emitted successfully')
-        } else {
-          console.error('Socket not available:', { socket: !!socket, isConnected })
         }
       } else {
         const errorData = await response.json()

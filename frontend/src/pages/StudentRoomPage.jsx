@@ -31,6 +31,7 @@ function StudentRoomPage() {
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState('')
   const [currentQuestion, setCurrentQuestion] = useState(null)
+  const [questionQueue, setQuestionQueue] = useState([])
   const [selectedOptions, setSelectedOptions] = useState([]) // Array for MSQ support
   const [submitted, setSubmitted] = useState(false)
   const [hasAnsweredPoll, setHasAnsweredPoll] = useState(false) // Track if student has answered at least one poll
@@ -42,6 +43,17 @@ function StudentRoomPage() {
   const [showFeedbackModal, setShowFeedbackModal] = useState(false)
   const timerIntervalRef = useRef(null)
   const resultsNavTimerRef = useRef(null)
+  const currentQuestionRef = useRef(null)
+  const questionQueueRef = useRef([])
+  const submittedRef = useRef(false)
+  const handledQuestionIdsRef = useRef(new Set())
+  const roomRef = useRef(null)
+  const userRef = useRef(null)
+  const tokenRef = useRef(null)
+
+  roomRef.current = room
+  userRef.current = user
+  tokenRef.current = token
 
   // Video mode: students watch independently (pause + rewind allowed, no forward-seek), and the
   // player pauses locally while a question is live.
@@ -95,6 +107,68 @@ function StudentRoomPage() {
     }
   }, [isConnected, room?.code, user?._id])
 
+  const getQuestionKey = (qObj) => {
+    if (!qObj || typeof qObj !== 'object') return ''
+    const id = qObj._id || qObj.id
+    if (id) return String(id)
+    return qObj.question ? `text:${qObj.question}` : ''
+  }
+
+  const markQuestionHandled = (qObj) => {
+    const key = getQuestionKey(qObj)
+    if (key) handledQuestionIdsRef.current.add(key)
+  }
+
+  const advanceToNextQuestion = () => {
+    if (currentQuestionRef.current) {
+      markQuestionHandled(currentQuestionRef.current)
+    }
+    if (questionQueueRef.current.length > 0) {
+      const [nextQ, ...rest] = questionQueueRef.current
+      questionQueueRef.current = rest
+      setQuestionQueue(rest)
+      activateQuestion(nextQ, nextQ.timeToAnswer)
+    } else {
+      currentQuestionRef.current = null
+      submittedRef.current = false
+      setCurrentQuestion(null)
+    }
+  }
+
+  const activateQuestion = (q, timerOverride) => {
+    if (timerIntervalRef.current) {
+      clearInterval(timerIntervalRef.current)
+      timerIntervalRef.current = null
+    }
+
+    currentQuestionRef.current = q
+    submittedRef.current = false
+    setCurrentQuestion(q)
+    setSelectedOptions([])
+    setSubmitted(false)
+    let remaining = timerOverride || q.timeToAnswer || 30
+    setTimeLeft(remaining)
+
+    timerIntervalRef.current = setInterval(() => {
+      remaining -= 1
+      if (remaining <= 0) {
+        if (timerIntervalRef.current) {
+          clearInterval(timerIntervalRef.current)
+          timerIntervalRef.current = null
+        }
+        setTimeLeft(0)
+        const r = roomRef.current
+        const u = userRef.current
+        if (r?._id && u?._id) {
+          fetchPastResponses(r._id, u._id)
+        }
+        advanceToNextQuestion()
+        return
+      }
+      setTimeLeft(remaining)
+    }, 1000)
+  }
+
   const handleQuestionPayload = (data) => {
     let q = (data && data.question && typeof data.question === 'object') ? data.question : data
     if (typeof q === 'string') {
@@ -102,40 +176,39 @@ function StudentRoomPage() {
     }
     if (!q || (!q.question && !q._id)) return
 
-    // If student is already answering this exact question, don't restart countdown or clear selections
-    const incomingId = String(q._id || q.id || '')
-    if (incomingId && currentQuestion) {
-      const activeId = String(currentQuestion._id || currentQuestion.id || '')
-      if (incomingId === activeId) {
+    const timerVal = (data && typeof data === 'object' && data.timer) ? data.timer : q.timeToAnswer
+    const incomingKey = getQuestionKey(q)
+
+    // Deduplicate against currently active, already handled, and already queued questions
+    if (incomingKey) {
+      if (getQuestionKey(currentQuestionRef.current) === incomingKey) {
+        return
+      }
+      if (handledQuestionIdsRef.current.has(incomingKey)) {
+        return
+      }
+      if (questionQueueRef.current.some(item => getQuestionKey(item) === incomingKey)) {
         return
       }
     }
 
-    if (timerIntervalRef.current) {
-      clearInterval(timerIntervalRef.current)
-      timerIntervalRef.current = null
+    if (!currentQuestionRef.current) {
+      activateQuestion(q, timerVal)
+      return
     }
 
-    setCurrentQuestion(q)
-    setSelectedOptions([])
-    setSubmitted(false)
-    const tta = data.timer || q.timeToAnswer || 30
-    setTimeLeft(tta)
+    // If student already submitted the active question, immediately transition to the incoming one
+    if (submittedRef.current) {
+      markQuestionHandled(currentQuestionRef.current)
+      activateQuestion(q, timerVal)
+      return
+    }
 
-    timerIntervalRef.current = setInterval(() => {
-      setTimeLeft(prev => {
-        if (prev <= 1) {
-          clearInterval(timerIntervalRef.current)
-          timerIntervalRef.current = null
-          if (room?._id && user?._id) {
-            fetchPastResponses(room._id, user._id)
-          }
-          setCurrentQuestion(null)
-          return 0
-        }
-        return prev - 1
-      })
-    }, 1000)
+    // Active question is still unanswered: queue the incoming question instead of overwriting it
+    const queuedItem = timerVal ? { ...q, timeToAnswer: timerVal } : q
+    const nextQueue = [...questionQueueRef.current, queuedItem]
+    questionQueueRef.current = nextQueue
+    setQuestionQueue(nextQueue)
   }
 
   useEffect(() => {
@@ -146,16 +219,35 @@ function StudentRoomPage() {
     }
 
     const handleQuestionEnded = (data) => {
+      const endedId = data?.questionId ? String(data.questionId) : ''
+      const activeId = currentQuestionRef.current?._id || currentQuestionRef.current?.id
+      const r = roomRef.current
+      const u = userRef.current
+
+      if (endedId && activeId && endedId !== String(activeId)) {
+        // Ended question might be in the queue rather than the currently displayed one
+        handledQuestionIdsRef.current.add(endedId)
+        const filtered = questionQueueRef.current.filter(item => String(item._id || item.id || '') !== endedId)
+        if (filtered.length !== questionQueueRef.current.length) {
+          questionQueueRef.current = filtered
+          setQuestionQueue(filtered)
+        }
+        if (r?._id && u?._id) {
+          fetchPastResponses(r._id, u._id)
+        }
+        return
+      }
+
       if (timerIntervalRef.current) {
         clearInterval(timerIntervalRef.current)
         timerIntervalRef.current = null
       }
-      
-      if (room?._id && user?._id) {
-        fetchPastResponses(room._id, user._id)
+
+      if (r?._id && u?._id) {
+        fetchPastResponses(r._id, u._id)
       }
       setResults(data?.results || null)
-      setCurrentQuestion(null)
+      advanceToNextQuestion()
     }
 
     const handleNewQuestion = (data) => {
@@ -166,8 +258,10 @@ function StudentRoomPage() {
     // question pushed WHILE we were briefly disconnected would have been missed. Re-pull the
     // room's questions so any missed one surfaces without the student manually refreshing.
     const handleReconnect = () => {
-      if (room?._id && user?._id) {
-        fetchPastResponses(room._id, user._id)
+      const r = roomRef.current
+      const u = userRef.current
+      if (r?._id && u?._id) {
+        fetchPastResponses(r._id, u._id)
       }
     }
 
@@ -191,7 +285,7 @@ function StudentRoomPage() {
       setSessionEnded(true)
       const delay = Math.random() * RESULTS_NAV_JITTER_MS
       resultsNavTimerRef.current = setTimeout(() => {
-        navigate(`/student/room/${room?._id}/results`)
+        navigate(`/student/room/${roomRef.current?._id || room?._id}/results`)
       }, delay)
     })
 
@@ -204,6 +298,10 @@ function StudentRoomPage() {
       socket.off('video:resume', handleVideoResume)
       socket.off('connect', handleReconnect)
       socket.off('room:ended')
+      if (timerIntervalRef.current) {
+        clearInterval(timerIntervalRef.current)
+        timerIntervalRef.current = null
+      }
       if (resultsNavTimerRef.current) clearTimeout(resultsNavTimerRef.current)
     }
   }, [socket, navigate, room?._id])
@@ -256,17 +354,18 @@ function StudentRoomPage() {
     }
   }
 
-  // Background check: if no question is active, check past responses every 4 seconds
-  // so any mobile sleep/WS packet drop seamlessly catches newly launched polls.
+  // Background check: if no unanswered question is active, check past responses every 4 seconds
+  // so any mobile sleep/WS packet drop seamlessly catches newly launched polls (including while
+  // waiting on the "Answer Submitted" screen for the next question).
   useEffect(() => {
-    if (currentQuestion || sessionEnded || !room?._id || !user?._id) return
+    if ((currentQuestion && !submitted) || sessionEnded || !room?._id || !user?._id) return
 
     const pollInterval = setInterval(() => {
       fetchPastResponses(room._id, user._id)
     }, 4000)
 
     return () => clearInterval(pollInterval)
-  }, [currentQuestion, sessionEnded, room?._id, user?._id])
+  }, [currentQuestion, submitted, sessionEnded, room?._id, user?._id])
   
   const fetchPastResponses = async (roomId, studentId) => {
     if (!roomId || !studentId) {
@@ -277,7 +376,7 @@ function StudentRoomPage() {
       console.log('[StudentRoom] Fetching past responses for room:', roomId, 'student:', studentId)
       const response = await fetch(`${API_URL}/responses/room/${roomId}/student/${studentId}`, {
         headers: {
-          'Authorization': `Bearer ${token}`
+          'Authorization': `Bearer ${tokenRef.current || token}`
         }
       })
       if (!response.ok) {
@@ -290,12 +389,18 @@ function StudentRoomPage() {
         if (data.questions.some(q => q.answered)) {
           setHasAnsweredPoll(true)
         }
+        data.questions.forEach(q => {
+          if (q.answered && q._id) {
+            handledQuestionIdsRef.current.add(String(q._id))
+          }
+        })
 
-        // Recover live active question if student joined mid-poll or reloaded
-        const liveQ = data.questions.find(q => q.resultPending && !q.answered)
-        if (liveQ) {
-          console.log('[StudentRoom] Recovering active live poll on load/refresh:', liveQ)
-          handleQuestionPayload(liveQ)
+        // Recover ALL open live questions in chronological order (API returns newest-first)
+        const liveQuestions = data.questions.filter(q => q.resultPending && !q.answered)
+        if (liveQuestions.length > 0) {
+          const ordered = [...liveQuestions].reverse()
+          console.log('[StudentRoom] Recovering active live poll(s) on load/refresh:', ordered.length)
+          ordered.forEach(q => handleQuestionPayload(q))
         }
       }
     } catch (err) {
@@ -316,8 +421,12 @@ function StudentRoomPage() {
 
     // Lock the UI immediately so the student sees their answer registered and cannot double-submit,
     // even though the network POST itself is deferred by a small random delay.
+    submittedRef.current = true
     setSubmitted(true)
     setHasAnsweredPoll(true) // Prevent accidental leave after answering
+    if (questionId) {
+      handledQuestionIdsRef.current.add(String(questionId))
+    }
 
     // Client-side jitter: spread submissions across 0–2s so a synchronized classroom of 500+ does
     // not all hit POST /responses in the same instant. A simultaneous burst saturates the 2-core
@@ -337,7 +446,7 @@ function StudentRoomPage() {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
+          'Authorization': `Bearer ${tokenRef.current || token}`
         },
         body: JSON.stringify({
           roomId,
@@ -359,6 +468,12 @@ function StudentRoomPage() {
 
     if (roomId && studentId) {
       fetchPastResponses(roomId, studentId)
+    }
+
+    // If another question is queued and we are still on this submitted question, advance right away
+    const activeId = String(currentQuestionRef.current?._id || currentQuestionRef.current?.id || '')
+    if (questionQueueRef.current.length > 0 && (!questionId || activeId === String(questionId))) {
+      advanceToNextQuestion()
     }
   }
 
@@ -666,6 +781,19 @@ function StudentRoomPage() {
             }}>
               {/* Timer */}
               <div style={{ textAlign: 'center', marginBottom: '24px' }}>
+                {questionQueue.length > 0 && (
+                  <div style={{
+                    display: 'inline-block',
+                    marginBottom: '12px',
+                    padding: '4px 12px',
+                    borderRadius: '999px',
+                    background: 'rgba(255,255,255,0.2)',
+                    fontSize: '12px',
+                    fontWeight: '600'
+                  }}>
+                    +{questionQueue.length} more {questionQueue.length === 1 ? 'question' : 'questions'} queued
+                  </div>
+                )}
                 <div style={{
                   width: '100px',
                   height: '100px',
@@ -783,7 +911,7 @@ function StudentRoomPage() {
                 }}>
                   <p style={{ fontSize: '18px', fontWeight: '600' }}>✓ Answer Submitted</p>
                   <p style={{ fontSize: '14px', opacity: 0.9, marginTop: '8px' }}>
-                    Waiting for next question...
+                    {questionQueue.length > 0 ? 'Loading next question...' : 'Waiting for next question...'}
                   </p>
                 </div>
               ) : (

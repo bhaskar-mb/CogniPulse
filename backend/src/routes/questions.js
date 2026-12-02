@@ -112,6 +112,13 @@ router.get('/jobs/:jobId', authorize('teacher'), requireApprovedTeacher, async (
 router.post('/', authorize('teacher'), requireApprovedTeacher, async (req, res) => {
   try {
     const Question = (await import('../models/Question.js')).default
+    const {
+      normalizeQuestionType,
+      normalizeQuestionDifficulty,
+      normalizeQuestionOptions,
+      setLiveQuestion,
+      sanitizeQuestionForStudents
+    } = await import('../services/liveQuestionService.js')
     const { 
       roomId, 
       type, 
@@ -132,6 +139,12 @@ router.post('/', authorize('teacher'), requireApprovedTeacher, async (req, res) 
       return res.status(400).json({ error: 'Missing required fields' })
     }
 
+    const normalizedType = normalizeQuestionType(type, 'MCQ')
+    const normalizedDifficulty = normalizeQuestionDifficulty(difficulty, 'medium')
+    const normalizedOptions = normalizeQuestionOptions(options, normalizedType)
+    const normalizedTimeToAnswer = (Number(timeToAnswer) > 0 && Number.isFinite(Number(timeToAnswer))) ? Number(timeToAnswer) : 30
+    const normalizedPoints = (Number(points) > 0 && Number.isFinite(Number(points))) ? Number(points) : 100
+
     // Authorization: only the room's OWNING teacher may add questions to it. Without this,
     // any teacher could inject questions into another teacher's room by supplying its roomId.
     const Room = (await import('../models/Room.js')).default
@@ -147,36 +160,36 @@ router.post('/', authorize('teacher'), requireApprovedTeacher, async (req, res) 
     // literally (e.g. &quot;) on the student side.
     const sanitizedData = stripObject({
       roomId,
-      type,
-      question,
-      options,
-      explanation,
-      codeSnippet,
-      language,
-      difficulty,
-      conceptTags,
-      timeToAnswer,
-      points,
+      type: normalizedType,
+      question: String(question).trim(),
+      options: normalizedOptions,
+      explanation: explanation || '',
+      codeSnippet: codeSnippet || '',
+      language: language || 'javascript',
+      difficulty: normalizedDifficulty,
+      conceptTags: Array.isArray(conceptTags) ? conceptTags : [],
+      timeToAnswer: normalizedTimeToAnswer,
+      points: normalizedPoints,
       status,
-      segmentIndex
+      segmentIndex: Number.isFinite(Number(segmentIndex)) ? Number(segmentIndex) : 0
     })
 
     const newQuestion = new Question(sanitizedData)
 
     await newQuestion.save()
 
-    // Broadcast new_question via socket immediately from the backend REST handler so students receive it live
+    // Mark live & clear per-room question list cache on every approved launch (works on both
+    // stateful Socket.IO servers and serverless deployments where req.app.get('io') is unset).
+    let broadcasted = false
     if (status === 'approved') {
       try {
+        const { invalidateRoomQuestionsCache } = await import('./responses.js')
+        await setLiveQuestion(room._id, newQuestion._id)
+        invalidateRoomQuestionsCache(room._id)
+
         const io = req.app.get('io')
         if (io && room?.code) {
-          const { setLiveQuestion, sanitizeQuestionForStudents } = await import('../index.js')
-          if (typeof setLiveQuestion === 'function') {
-            setLiveQuestion(room._id, newQuestion._id)
-          }
-          const sanitized = typeof sanitizeQuestionForStudents === 'function' 
-            ? sanitizeQuestionForStudents(newQuestion)
-            : newQuestion
+          const sanitized = sanitizeQuestionForStudents(newQuestion)
           const startedPayload = {
             questionId: newQuestion._id,
             question: sanitized,
@@ -189,10 +202,9 @@ router.post('/', authorize('teacher'), requireApprovedTeacher, async (req, res) 
             room.code.toLowerCase(),
             String(room._id)
           ].filter(Boolean))]
-          for (const target of targets) {
-            io.to(target).emit('new_question', sanitized)
-            io.to(target).emit('question:started', startedPayload)
-          }
+          io.to(targets).emit('new_question', sanitized)
+          io.to(targets).emit('question:started', startedPayload)
+          broadcasted = true
         }
       } catch (socketErr) {
         console.error('Error broadcasting new_question from REST handler:', socketErr)
@@ -201,7 +213,8 @@ router.post('/', authorize('teacher'), requireApprovedTeacher, async (req, res) 
 
     res.status(201).json({
       success: true,
-      question: newQuestion
+      question: newQuestion,
+      broadcasted
     })
   } catch (error) {
     console.error('Error creating question:', error)

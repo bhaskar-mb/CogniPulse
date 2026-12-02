@@ -4,6 +4,7 @@ import Question from '../models/Question.js'
 import Response from '../models/Response.js'
 import Room from '../models/Room.js'
 import { config, AI_PROVIDERS } from '../config.js'
+import { normalizeQuestionType } from './liveQuestionService.js'
 
 // Re-export for convenience
 export { AI_PROVIDERS }
@@ -394,7 +395,7 @@ export function parseQuestions(responseText, expectedTypes = []) {
     }
     
     return questions.map((q, index) => {
-      const qType = q.type || (expectedTypes && expectedTypes[index]) || 'MCQ'
+      const qType = normalizeQuestionType(q.type, (expectedTypes && expectedTypes[index]) || 'MCQ')
       // Clean question text from filler sign-offs
       let cleanQ = (q.question || 'Question text missing')
         .replace(/\b(thank you|thanks for listening|thanks)\b[.!?]*$/i, '')

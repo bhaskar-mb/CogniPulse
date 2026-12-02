@@ -2,6 +2,7 @@ import { config } from '../config.js'
 import { retrieveChunksWithFallback } from './vectorStoreService.js'
 import StudentLearningProfile from '../models/StudentLearningProfile.js'
 import Transcript from '../models/Transcript.js'
+import { normalizeQuestionType, normalizeQuestionDifficulty } from './liveQuestionService.js'
 
 /**
  * Adaptive Classroom RAG Engine & Context Fusion Layer
@@ -270,13 +271,15 @@ function parseAndFormatQuestions(responseText, category, difficulty) {
         })
       }
 
+      const normalizedType = normalizeQuestionType(q.type, category === 'CODING' ? 'CODING' : (category === 'CONCEPT' ? 'CONCEPT' : 'MCQ'))
+      const normalizedDifficulty = normalizeQuestionDifficulty(q.difficulty, difficulty)
       return {
         id: `rag_${Date.now()}_${idx}`,
-        type: q.type || (category === 'CODING' ? 'CODING' : (category === 'CONCEPT' ? 'CONCEPT' : 'MCQ')),
+        type: normalizedType,
         question: qText,
         codeSnippet: q.codeSnippet || '',
         language: q.language || 'javascript',
-        difficulty: q.difficulty || difficulty,
+        difficulty: normalizedDifficulty,
         conceptTags: (q.conceptTags && q.conceptTags.length > 0) ? q.conceptTags.map(t => t.slice(0, 30)) : ['Lesson Topic'],
         options: rawOptions,
         explanation: (q.explanation || '').slice(0, 220),

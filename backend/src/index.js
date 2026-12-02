@@ -22,6 +22,7 @@ import { initRedis } from './config/redis.js'
 import { canJoinRoom } from './services/roomJoinAuthz.js'
 import { computeRanked } from './services/leaderboardAgg.js'
 import { computeRankedIncremental, invalidateLeaderboardCache } from './services/leaderboardCache.js'
+import { setLiveQuestion, sanitizeQuestionForStudents, getOpenLiveQuestions } from './services/liveQuestionService.js'
 
 // Import routes
 import authRoutes from './routes/auth.js'
@@ -559,52 +560,9 @@ async function verifyRoomOwner(socket, roomCode) {
 const videoProgress = new Map() // roomCode -> { time }
 const videoPaused = new Map() // roomCode -> true while the teacher's question popup is open (students hold their video paused)
 
-// Mark which question is CURRENTLY LIVE for a room. Set on every launch and NEVER cleared: the read
-// endpoints withhold the correct answer of `currentQuestion` from students while it is live, and it
-// stays the current one until the NEXT launch overwrites it (or the room ends). This is the only
-// desync-safe "poll is live" signal — a per-student/teacher timer can't be, since each student runs
-// their own answering window. Fire-and-forget.
-export async function setLiveQuestion(roomId, questionId) {
-  try {
-    const Room = (await import('./models/Room.js')).default
-    const Question = (await import('./models/Question.js')).default
-    const GRACE = Number(process.env.POLL_RESPONSE_GRACE_MS) || 10000
-    // Close the OUTGOING poll (the one leaving the live slot) to new responses, GRACE ms from now.
-    // The grace covers in-flight/late submits; once it passes, POST /responses refuses that poll, so
-    // a bot can no longer back-fill answers to polls that have already moved on. (The last poll of a
-    // session is never superseded, so it stays open until the room ends — see the POST guard.)
-    const room = await Room.findById(roomId).select('currentQuestion')
-    const outgoing = room?.currentQuestion
-    if (outgoing && String(outgoing) !== String(questionId)) {
-      await Question.updateOne({ _id: outgoing }, { $set: { closeAt: new Date(Date.now() + GRACE) } })
-    }
-    // The incoming poll is now live — clear any stale closeAt (e.g. if it is being re-launched).
-    await Question.updateOne({ _id: questionId }, { $set: { closeAt: null } })
-    await Room.updateOne({ _id: roomId }, { currentQuestion: questionId })
-    // Refresh the shared room-live cache so POST /responses can check the live poll without a Mongo
-    // read per submit (see services/roomLiveCache.js). Launch is the sole writer of this value.
-    const { setRoomLive } = await import('./services/roomLiveCache.js')
-    await setRoomLive(roomId, questionId)
-  } catch { /* non-fatal */ }
-}
-
-// Remove answer-revealing fields (which option is correct, and the explanation) from a question
-// before it is broadcast to STUDENTS on launch. Students receive this over the socket, so leaving
-// the answer in it lets them read `isCorrect` straight from the browser's WS frames. Removing it
-// breaks nothing: the teacher renders from its own local copy, scoring is computed server-side from
-// the submitted option index, and the answer is revealed afterwards through the results path. Option
-// order/count are preserved (students submit answers by index).
-export function sanitizeQuestionForStudents(q) {
-  if (!q || typeof q !== 'object') return q
-  const obj = typeof q.toObject === 'function' ? q.toObject() : { ...q }
-  const { explanation, ...rest } = obj
-  if (Array.isArray(rest.options)) {
-    rest.options = rest.options.map(o =>
-      (o && typeof o === 'object') ? (({ isCorrect, ...opt }) => opt)(o) : o
-    )
-  }
-  return rest
-}
+// Re-export live-question helpers (implementation lives in services/liveQuestionService.js so
+// serverless handlers can import them without loading the Socket.IO server module).
+export { setLiveQuestion, sanitizeQuestionForStudents }
 
 // Authenticate at connection time from the handshake token (client already sends auth:{token}),
 // so socket.data is populated BEFORE any event fires (no race). Unauthenticated sockets may still
@@ -728,25 +686,23 @@ io.on('connection', (socket) => {
       // Start question scheduler for this room (LPS feature)
       startQuestionScheduler(canonicalCode, io)
 
-      // Late-join recovery: if this room has an active live question, immediately deliver it to this socket!
-      if (room.currentQuestion) {
-        try {
-          const Question = (await import('./models/Question.js')).default
-          const currentQ = await Question.findById(room.currentQuestion).lean()
-          if (currentQ && currentQ.status === 'approved') {
-            const sanitized = sanitizeQuestionForStudents(currentQ)
-            const livePayload = {
-              questionId: currentQ._id,
-              question: sanitized,
-              timer: currentQ.timeToAnswer || 30,
-              startTime: Date.now()
-            }
-            socket.emit('new_question', sanitized)
-            socket.emit('question:started', livePayload)
+      // Late-join recovery: deliver all currently-open live questions (chronological order) so a
+      // student joining/reconnecting after 1 or more questions were launched receives every open poll.
+      try {
+        const openQuestions = await getOpenLiveQuestions(room._id, room.currentQuestion)
+        for (const q of openQuestions) {
+          const sanitized = sanitizeQuestionForStudents(q)
+          const livePayload = {
+            questionId: q._id,
+            question: sanitized,
+            timer: q.timeToAnswer || 30,
+            startTime: Date.now()
           }
-        } catch (recoverErr) {
-          console.warn('[socket room:join] live question recovery error:', recoverErr.message)
+          socket.emit('new_question', sanitized)
+          socket.emit('question:started', livePayload)
         }
+      } catch (recoverErr) {
+        console.warn('[socket room:join] live question recovery error:', recoverErr.message)
       }
 
       // Seed the joining socket with the teacher's last known video position (video mode) so a
@@ -802,7 +758,7 @@ io.on('connection', (socket) => {
   socket.on('question:start', async (data) => {
     const room = await verifyRoomOwner(socket, data?.roomCode)
     if (!room) return
-    if (data.questionId) setLiveQuestion(room._id, data.questionId)
+    if (data.questionId) await setLiveQuestion(room._id, data.questionId)
     const sanitized = sanitizeQuestionForStudents(data.question)
     const payload = {
       questionId: data.questionId,
@@ -818,10 +774,8 @@ io.on('connection', (socket) => {
       String(room._id),
       data.roomCode
     ].filter(Boolean))]
-    for (const target of targets) {
-      io.to(target).emit('question:started', payload)
-      io.to(target).emit('new_question', sanitized)
-    }
+    io.to(targets).emit('question:started', payload)
+    io.to(targets).emit('new_question', sanitized)
   })
 
   socket.on('question:end', async (data) => {
@@ -839,9 +793,7 @@ io.on('connection', (socket) => {
       String(room._id),
       data.roomCode
     ].filter(Boolean))]
-    for (const target of targets) {
-      io.to(target).emit('question:ended', payload)
-    }
+    io.to(targets).emit('question:ended', payload)
   })
 
   // New question pushed by the teacher (manually created or approved)
@@ -853,7 +805,7 @@ io.on('connection', (socket) => {
     }
     if (data.question) {
       const qId = data.question._id || data.question.id
-      if (qId) setLiveQuestion(room._id, qId)
+      if (qId) await setLiveQuestion(room._id, qId)
       const sanitized = sanitizeQuestionForStudents(data.question)
       const startedPayload = {
         questionId: qId,
@@ -869,10 +821,8 @@ io.on('connection', (socket) => {
         String(room._id),
         data.roomCode
       ].filter(Boolean))]
-      for (const target of targets) {
-        io.to(target).emit('new_question', sanitized)
-        io.to(target).emit('question:started', startedPayload)
-      }
+      io.to(targets).emit('new_question', sanitized)
+      io.to(targets).emit('question:started', startedPayload)
     }
   })
 

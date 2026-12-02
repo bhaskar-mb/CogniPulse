@@ -109,22 +109,28 @@ function CreateQuestionOverlay({ isOpen, onClose, onLaunch, defaultType = 'MCQ' 
     })
 
     // Start launched timer - question is now live
+    if (launchedTimerRef.current) {
+      clearInterval(launchedTimerRef.current)
+      launchedTimerRef.current = null
+    }
+    let remaining = timeToAnswer
     setIsLaunched(true)
-    setLaunchedTimeLeft(timeToAnswer)
+    setLaunchedTimeLeft(remaining)
     
     launchedTimerRef.current = setInterval(() => {
-      setLaunchedTimeLeft(prev => {
-        if (prev <= 1) {
+      remaining -= 1
+      if (remaining <= 0) {
+        if (launchedTimerRef.current) {
           clearInterval(launchedTimerRef.current)
           launchedTimerRef.current = null
-          // Auto-close when timer hits 0
-          setTimeout(() => {
-            handleCloseAndReset()
-          }, 500)
-          return 0
         }
-        return prev - 1
-      })
+        setLaunchedTimeLeft(0)
+        setTimeout(() => {
+          handleCloseAndReset()
+        }, 500)
+        return
+      }
+      setLaunchedTimeLeft(remaining)
     }, 1000)
   }
 

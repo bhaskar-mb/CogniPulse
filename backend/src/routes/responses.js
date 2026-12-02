@@ -69,6 +69,13 @@ const ROOM_QUESTIONS_TTL_MS = Number(process.env.ROOM_QUESTIONS_CACHE_TTL_MS) ||
 const roomQuestionsCache = new Map()    // roomId(str) -> { questions, expiresAt(ms) }
 const roomQuestionsInflight = new Map() // roomId(str) -> Promise<questions>  (single-flight)
 
+export function invalidateRoomQuestionsCache(roomId) {
+  if (!roomId) return
+  const key = String(roomId)
+  roomQuestionsCache.delete(key)
+  roomQuestionsInflight.delete(key)
+}
+
 async function getRoomQuestionsCached(Question, roomObjectId) {
   const key = String(roomObjectId)
   const hit = roomQuestionsCache.get(key)
@@ -594,12 +601,15 @@ router.get('/room/:roomId/student/:studentId', async (req, res) => {
     // option is correct and withhold the student's own isCorrect + pointsEarned until the poll is no
     // longer current (next launch / room end → revealed via the normal path / results snapshot).
     const activeQid = (!ended && room?.currentQuestion) ? String(room.currentQuestion) : null
+    const nowMs = Date.now()
+    const graceMs = Number(process.env.POLL_RESPONSE_GRACE_MS) || 10000
 
     // Merge questions with response data
     const questionsWithResponses = questions.map(q => {
       const qIdStr = toIdString(q._id)
       const studentResponse = responseMap[qIdStr]
-      const isActive = !!activeQid && qIdStr === activeQid
+      const stillInLiveWindow = !!q.closeAt && (new Date(q.closeAt).getTime() - graceMs) > nowMs
+      const isActive = !ended && ((!!activeQid && qIdStr === activeQid) || stillInLiveWindow)
       // Strip which option is correct for the still-live poll. Map to NEW objects — the question list
       // is a shared cache and must never be mutated (see the cache's read-only invariant).
       const options = isActive
